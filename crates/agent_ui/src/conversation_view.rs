@@ -2325,10 +2325,12 @@ impl ConversationView {
 
                 // Session titles are the agent's responsibility, but many
                 // external agents never provide one; fall back to a
-                // client-side summary of the first turn. A reported idle
-                // without a stop reason also ends the turn normally. Native
-                // threads title themselves.
+                // client-side summary of the first turn, unless automatic
+                // titles are turned off. A reported idle without a stop
+                // reason also ends the turn normally. Native threads title
+                // themselves.
                 if self.as_native_thread(cx).is_none()
+                    && AgentSettings::get_global(cx).auto_generate_thread_titles
                     && matches!(stop_reason, Some(acp_v2::StopReason::EndTurn) | None)
                 {
                     maybe_generate_thread_title(&thread, cx);
@@ -22426,6 +22428,41 @@ pub(crate) mod tests {
             provider.completion_count(),
             1,
             "an untitled thread whose first turn ends normally should request a generated title"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_end_turn_skips_client_side_title_generation_when_auto_titles_are_off(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    auto_generate_thread_titles: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let provider = cx.update(LanguageModelRegistry::test);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let message_editor = message_editor(&conversation_view, cx);
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("How do lifetimes work in Rust?", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            provider.completion_count(),
+            0,
+            "with agent.auto_generate_thread_titles off, the first turn must not request a title"
         );
     }
 
