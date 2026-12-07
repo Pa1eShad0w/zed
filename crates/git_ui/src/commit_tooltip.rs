@@ -1,10 +1,10 @@
-use crate::commit_view::CommitView;
+use crate::commit_view::{CommitView, CommitViewOptions};
 use anyhow::Result;
 use askpass::AskPassDelegate;
 use editor::hover_markdown_style;
 use futures::Future;
 use git::blame::BlameEntry;
-use git::repository::CommitSummary;
+use git::repository::{CommitSummary, RepoPath};
 use git::{GitRemote, commit::ParsedCommitMessage};
 use git_ui_core::askpass_modal::AskPassModal;
 use git_ui_core::notifications::show_error_toast;
@@ -18,7 +18,7 @@ use project::git_store::{Repository, UnshallowState};
 use settings::Settings;
 use std::hash::Hash;
 use theme_settings::ThemeSettings;
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 use ui::{Avatar, Chip, CopyButton, Divider, Tooltip, prelude::*, tooltip_container};
 use workspace::Workspace;
 
@@ -223,6 +223,7 @@ pub struct CommitTooltip {
     markdown: Entity<Markdown>,
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
+    reveal_file: Option<RepoPath>,
 }
 
 impl CommitTooltip {
@@ -258,6 +259,7 @@ impl CommitTooltip {
             cx,
         );
         tooltip.revision_label = blame.revision_label.clone().map(SharedString::from);
+        tooltip.reveal_file = RepoPath::new(&blame.filename).ok();
         tooltip
     }
 
@@ -286,6 +288,7 @@ impl CommitTooltip {
             workspace,
             scroll_handle: ScrollHandle::new(),
             markdown,
+            reveal_file: None,
         }
     }
 }
@@ -306,12 +309,10 @@ impl Render for CommitTooltip {
                 .unwrap_or_else(|| self.commit.sha.clone())
         });
         let full_sha = self.commit.sha.to_string();
-        let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-        let absolute_timestamp = time_format::format_localized_timestamp(
+        let absolute_timestamp = crate::git_timestamp::format_git_timestamp(
             self.commit.commit_time,
-            OffsetDateTime::now_utc(),
-            local_offset,
             time_format::TimestampFormat::MediumAbsolute,
+            cx,
         );
         let markdown_style = {
             let style = hover_markdown_style(window, cx);
@@ -340,6 +341,7 @@ impl Render for CommitTooltip {
         let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
         let repo = self.repository.clone();
         let workspace = self.workspace.clone();
+        let reveal_file = self.reveal_file.clone();
         let commit_summary = CommitSummary {
             sha: self.commit.sha.clone(),
             subject: self
@@ -455,8 +457,10 @@ impl Render for CommitTooltip {
                                                         commit_summary.sha.to_string(),
                                                         repo.downgrade(),
                                                         workspace.clone(),
-                                                        None,
-                                                        None,
+                                                        CommitViewOptions {
+                                                            reveal_file: reveal_file.clone(),
+                                                            ..Default::default()
+                                                        },
                                                         window,
                                                         cx,
                                                     );
@@ -476,23 +480,15 @@ impl Render for CommitTooltip {
     }
 }
 
-fn blame_entry_timestamp(blame_entry: &BlameEntry, format: time_format::TimestampFormat) -> String {
+pub(crate) fn blame_entry_timestamp(
+    blame_entry: &BlameEntry,
+    style: settings::GitDateStyle,
+    cx: &App,
+) -> String {
     match blame_entry.author_offset_date_time() {
-        Ok(timestamp) => {
-            let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-            time_format::format_localized_timestamp(
-                timestamp,
-                time::OffsetDateTime::now_utc(),
-                local_offset,
-                format,
-            )
-        }
+        Ok(timestamp) => crate::git_timestamp::format_git_date(timestamp, style, cx),
         Err(_) => "Error parsing date".to_string(),
     }
-}
-
-pub fn blame_entry_relative_timestamp(blame_entry: &BlameEntry) -> String {
-    blame_entry_timestamp(blame_entry, time_format::TimestampFormat::Relative)
 }
 
 pub(crate) fn shallow_boundary_notice(

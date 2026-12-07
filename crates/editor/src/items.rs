@@ -1,8 +1,8 @@
 use crate::{
     ActiveDebugLine, Anchor, Autoscroll, BufferSerialization, Capability, Editor, EditorEvent,
     EditorSettings, ExcerptRange, FormatTarget, MultiBuffer, MultiBufferSnapshot, NavigationData,
-    ReportEditorEvent, SelectionEffects, ToPoint as _,
-    display_map::HighlightKey,
+    ReportEditorEvent, RowExt as _, SelectionEffects, ToPoint as _,
+    display_map::{HighlightKey, ToDisplayPoint},
     editor_settings::SeedQuerySetting,
     persistence::{EditorDb, SerializedEditor},
     scroll::{ScrollAnchor, ScrollOffset},
@@ -934,23 +934,8 @@ impl Item for Editor {
         self.capability(cx)
     }
 
-    // Note: this mirrors the logic in `Editor::toggle_read_only`, but is reachable
-    // without relying on focus-based action dispatch.
-    fn toggle_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(buffer) = self.buffer.read(cx).as_singleton() {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_capability(
-                    match buffer.capability() {
-                        Capability::ReadWrite => Capability::Read,
-                        Capability::Read => Capability::ReadWrite,
-                        Capability::ReadOnly => Capability::ReadOnly,
-                    },
-                    cx,
-                );
-            });
-        }
-        cx.notify();
-        window.refresh();
+    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+        self.buffer.read(cx).as_singleton()
     }
 
     fn has_deleted_file(&self, cx: &App) -> bool {
@@ -990,7 +975,7 @@ impl Item for Editor {
             self.report_editor_event(ReportEditorEvent::Saved { auto_saved: false }, None, cx);
         }
 
-        let buffers = self.buffer().clone().read(cx).all_buffers();
+        let buffers = self.buffer().read(cx).all_buffers();
         let buffers = buffers
             .into_iter()
             .map(|handle| handle.read(cx).base_buffer().unwrap_or(handle.clone()))
@@ -2579,6 +2564,9 @@ pub(crate) fn handle_lsp_show_document(
         request.respond(false);
         return Task::ready(());
     };
+    let active_editor_id = workspace
+        .active_item_as::<Editor>(cx)
+        .map(|editor| editor.entity_id());
     let open_task = workspace.open_abs_path(
         abs_path,
         OpenOptions {
@@ -2594,16 +2582,38 @@ pub(crate) fn handle_lsp_show_document(
             Ok(item) => match item.downcast::<Editor>().zip(request.selection) {
                 Some((editor, selection)) => editor
                     .update_in(cx, |editor, window, cx| {
-                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        let display_snapshot = editor.display_snapshot(cx);
+                        let buffer_snapshot = display_snapshot.buffer_snapshot();
                         let range = language::range_from_lsp(selection);
-                        let start = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.start, Bias::Left),
+                        let start = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.start, Bias::Left),
                         );
-                        let end = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.end, Bias::Left),
+                        let end = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.end, Bias::Left),
                         );
+                        let target_on_screen = active_editor_id == Some(cx.entity_id())
+                            && editor.visible_line_count().is_some_and(|visible_lines| {
+                                let scroll_top = editor
+                                    .scroll_manager
+                                    .scroll_position(&display_snapshot, cx)
+                                    .y;
+                                let scroll_bottom = scroll_top + visible_lines;
+                                let start_row =
+                                    start.to_display_point(&display_snapshot).row().as_f64();
+                                let end_row =
+                                    end.to_display_point(&display_snapshot).row().as_f64();
+                                start_row >= scroll_top
+                                    && start_row < scroll_bottom
+                                    && end_row >= scroll_top
+                                    && end_row < scroll_bottom
+                            });
+                        let autoscroll = if target_on_screen {
+                            Autoscroll::fit()
+                        } else {
+                            Autoscroll::center()
+                        };
                         editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()),
+                            SelectionEffects::scroll(autoscroll),
                             window,
                             cx,
                             |selections| selections.select_ranges([start..end]),
@@ -2635,6 +2645,7 @@ mod tests {
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use util::{path, paths::PathWithPosition, rel_path::RelPath};
+    use workspace::item::ItemHandle as _;
     use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
 
     #[test]
@@ -2645,6 +2656,36 @@ mod tests {
         // A dirty buffer larger than the cap is NOT serialized, so a huge file
         // can't balloon the workspace database.
         assert!(!should_serialize_buffer_contents(true, true, max + 1, max));
+    }
+
+    #[gpui::test]
+    fn test_read_only_toggle_requires_singleton_buffer(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let buffer = cx.new(|cx| Buffer::local("text", cx));
+        let (singleton_editor, cx) = cx.add_window_view({
+            let buffer = buffer.clone();
+            |window, cx| Editor::for_buffer(buffer, None, window, cx)
+        });
+        let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+        let multibuffer_editor = cx.new_window_entity(|window, cx| {
+            Editor::for_multibuffer(multibuffer.clone(), None, window, cx)
+        });
+
+        cx.update(|window, cx| {
+            assert_eq!(
+                singleton_editor.read_only_toggle_buffer(cx).as_ref(),
+                Some(&buffer)
+            );
+            singleton_editor.toggle_read_only(window, cx);
+            assert_eq!(buffer.read(cx).capability(), Capability::Read);
+            singleton_editor.toggle_read_only(window, cx);
+            assert_eq!(buffer.read(cx).capability(), Capability::ReadWrite);
+
+            assert_eq!(multibuffer_editor.read_only_toggle_buffer(cx), None);
+            multibuffer_editor.toggle_read_only(window, cx);
+            assert_eq!(multibuffer.read(cx).capability(), Capability::ReadWrite);
+        });
     }
 
     #[gpui::test]
