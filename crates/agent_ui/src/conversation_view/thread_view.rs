@@ -845,7 +845,7 @@ pub struct TurnFields {
     pub reported_activity_generation: Option<u64>,
 }
 
-enum QueuedMessageDispatchSource {
+pub(super) enum QueuedMessageDispatchSource {
     Automatic,
     Manual,
 }
@@ -3163,12 +3163,25 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_queued_message(id, QueuedMessageDispatchSource::Manual, window, cx);
+    }
+
+    /// Sends a queued entry ahead of its turn. Only a `Manual` send moves focus
+    /// to this thread's composer; a send nobody clicked, such as a scheduled
+    /// message coming due, must not pull focus away from where the user is typing.
+    pub(super) fn send_queued_message(
+        &mut self,
+        id: QueueEntryId,
+        source: QueuedMessageDispatchSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.validate_queued_entry(id, cx) {
             return;
         }
         let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
         if let Some(entry) = self.message_queue.send_now(id, is_generating) {
-            self.dispatch_queued_entry(entry, QueuedMessageDispatchSource::Manual, window, cx);
+            self.dispatch_queued_entry(entry, source, window, cx);
         }
     }
 

@@ -28,7 +28,7 @@ use ui::{
 };
 use util::ResultExt as _;
 
-use super::ThreadView;
+use super::{QueuedMessageDispatchSource, ThreadView};
 use crate::message_editor::MessageEditor;
 
 /// Stable identity of a scheduled message. Unlike `QueueEntryId` (a
@@ -545,7 +545,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         let due = self.scheduled.due_now(Utc::now());
-        self.fire_scheduled_messages(due, window, cx);
+        self.fire_scheduled_messages(due, QueuedMessageDispatchSource::Automatic, window, cx);
     }
 
     /// The shared fire routine, driven by the wake-up timer (everything
@@ -553,14 +553,16 @@ impl ThreadView {
     /// is deleted and that deletion is awaited to disk *before* the content
     /// is enqueued: a crash after the send must not resurrect the record on
     /// restart and double-send it (spec §3 prefers loss over double-send).
-    /// After enqueueing, an idle thread dispatches the queue front through
-    /// the existing send-now path, which yields all three behaviors of the
-    /// spec §4 table: generating → the fired message waits at the queue
-    /// tail; idle with an empty queue → the fired message itself starts a
-    /// turn; idle with a stale paused queue → the queue front drains first.
+    /// After enqueueing, an idle thread sends the queue front ahead of its
+    /// turn, which yields all three behaviors of the spec §4 table:
+    /// generating → the fired message waits at the queue tail; idle with an
+    /// empty queue → the fired message itself starts a turn; idle with a
+    /// stale paused queue → the queue front drains first. `source` decides
+    /// whether that send may take focus: Send Now may, a timer fire must not.
     fn fire_scheduled_messages(
         &mut self,
         ids: Vec<ScheduledMessageId>,
+        source: QueuedMessageDispatchSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -600,7 +602,7 @@ impl ThreadView {
                 if this.thread.read(cx).status() == ThreadStatus::Idle
                     && let Some(front_id) = this.message_queue.first_id()
                 {
-                    this.send_queued_message_now(front_id, window, cx);
+                    this.send_queued_message(front_id, source, window, cx);
                 }
             })
             .ok();
@@ -617,7 +619,12 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.fire_scheduled_messages(vec![id.clone()], window, cx);
+        self.fire_scheduled_messages(
+            vec![id.clone()],
+            QueuedMessageDispatchSource::Manual,
+            window,
+            cx,
+        );
     }
 
     /// Cancels one entry and returns its content to the main message
@@ -2145,6 +2152,130 @@ mod view_tests {
                 "the fired message was dispatched, not left queued"
             );
             assert!(view.scheduled.set.is_empty());
+        });
+    }
+
+    /// Paints a conversation in a workspace pane, as the agent panel does.
+    struct ConversationItem(Entity<ConversationView>);
+
+    impl workspace::Item for ConversationItem {
+        type Event = ();
+
+        fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+            "Conversation".into()
+        }
+    }
+
+    impl EventEmitter<()> for ConversationItem {}
+
+    impl Focusable for ConversationItem {
+        fn focus_handle(&self, cx: &App) -> FocusHandle {
+            self.0.read(cx).focus_handle(cx)
+        }
+    }
+
+    impl Render for ConversationItem {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+
+    /// Shows the conversation in a pane and focuses a plain editor in a split
+    /// beside it, standing in for wherever the user is typing when a scheduled
+    /// message fires. Both are painted, so focus stays wherever it is put; an
+    /// unpainted composer would hand focus back on the next draw and hide a
+    /// send that takes it.
+    fn show_conversation_and_focus_editor_beside_it(
+        conversation_view: &Entity<ConversationView>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<Editor> {
+        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let conversation = cx.new(|_| ConversationItem(conversation_view.clone()));
+                workspace.add_item_to_active_pane(Box::new(conversation), None, true, window, cx);
+                let editor = cx.new(|cx| Editor::single_line(window, cx));
+                workspace.split_item(
+                    workspace::SplitDirection::Right,
+                    Box::new(editor.clone()),
+                    window,
+                    cx,
+                );
+                editor.focus_handle(cx).focus(window, cx);
+                editor
+            })
+            .expect("workspace should be alive");
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        editor
+    }
+
+    #[gpui::test]
+    async fn test_timer_fire_on_idle_thread_keeps_focus_where_the_user_is(cx: &mut TestAppContext) {
+        init_view_test(cx);
+        let (conversation_view, view, cx) = setup_thread_view(StubAgentConnection::new(), cx).await;
+        let elsewhere = show_conversation_and_focus_editor_beside_it(&conversation_view, cx);
+
+        let now = Utc::now();
+        seed_scheduled_message(
+            &view,
+            scheduled_text_message(
+                "scheduled kick-off",
+                now - chrono::Duration::seconds(1),
+                now,
+            ),
+            cx,
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.fire_due_scheduled_messages(window, cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                user_message_texts(view, cx),
+                vec!["scheduled kick-off".to_string()]
+            );
+        });
+        elsewhere.update_in(cx, |editor, window, cx| {
+            assert!(
+                editor.focus_handle(cx).is_focused(window),
+                "a timer fire is not a user action and must not take focus from where the user is typing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_send_now_on_idle_thread_moves_focus_to_the_thread(cx: &mut TestAppContext) {
+        init_view_test(cx);
+        let (conversation_view, view, cx) = setup_thread_view(StubAgentConnection::new(), cx).await;
+        let elsewhere = show_conversation_and_focus_editor_beside_it(&conversation_view, cx);
+
+        let now = Utc::now();
+        let message = scheduled_text_message("send me now", now + chrono::Duration::hours(1), now);
+        let id = message.id.clone();
+        seed_scheduled_message(&view, message, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.send_scheduled_message_now(&id, window, cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                user_message_texts(view, cx),
+                vec!["send me now".to_string()]
+            );
+        });
+        elsewhere.update_in(cx, |editor, window, cx| {
+            assert!(!editor.focus_handle(cx).is_focused(window));
+        });
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.message_editor.focus_handle(cx).is_focused(window),
+                "Send Now is a click on the thread, so its composer takes focus like other manual sends"
+            );
         });
     }
 
